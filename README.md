@@ -4,7 +4,7 @@ Drive-bay lights and bay maps for SAS disk shelves attached to an **HP/HPE Smart
 HBA mode**, without swapping the controller for an LSI/Broadcom HBA.
 
 - `hpsa-ses map`: which disk is in which bay, read from the shelf itself
-- `hpsa-ses locate 9 on`: blink bay 9's identify light
+- `hpsa-ses locate 9 on`: bay 9's identify light (refused for an empty bay; `--force` overrides)
 - `hpsa-ses fault 9 on`: steady fault light on bay 9
 - `hpsa-ses leds`: lights follow ZFS automatically: failed disk = fault (amber), and on HP ProLiant
   backplanes the **drive-status light in the center of the activity ring turns green for pool members**,
