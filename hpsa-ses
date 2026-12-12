@@ -16,7 +16,7 @@ usage: hpsa-ses [-c /dev/sgN] [-e ENCLOSURE] COMMAND
   fault BAY on|off        set / clear the bay's fault light
   dnr BAY on|off          set / clear the bay's "do not remove" request (HP caddies: the center light)
   array BAY VALUE         raw SES array-slot request byte (0x80 OK, 0x20 hot spare, 0x08 in critical array...)
-  leds [--pretend-failed ID[,ID]]
+  leds [--pretend-failed ID[,ID]]         (one line per change: "[<model> <enclosure wwid>] bay N: <state> - <serial> (...)")
                           make the lights of every enclosure (or just -e) follow ZFS (never touches locate):
                             failed disk (FAULTED/UNAVAIL/REMOVED/DEGRADED) -> fault (amber), stays on its
                               bay after the disk is pulled, until ZFS no longer lists it
@@ -294,7 +294,7 @@ def zfs_roles():
     return {k: v["role"] for k, v in zfs_disks().items()}
 
 
-def leds(fd, lun, enc):
+def leds(fd, lun, enc, model=""):
     """make one enclosure's lights follow ZFS:
        fault (amber) = failed disk, also on an emptied bay whose failed disk was pulled
        array slots (HP backplanes): pool member = OK (center green), spare = hot spare,
@@ -326,7 +326,7 @@ def leds(fd, lun, enc):
         now = (bool(e[3] & 0x20), bool(e[2] & 0x40), e[1] if t == 0x17 else arr)
         if now != (fault, dnr, arr):
             set_slot(fd, lun, bay, fault=fault, dnr=dnr, array=arr if t == 0x17 else None, quiet=True)
-            print(f"bay {bay}: {role or 'not in a pool'}{' - ' + serial if serial else ''}"
+            print(f"[{model} {enc}] bay {bay}: {role or 'not in a pool'}{' - ' + serial if serial else ''}"
                   f" (fault {'on' if fault else 'off'}, do-not-remove {'on' if dnr else 'off'}"
                   f"{', array 0x%02x' % arr if t == 0x17 else ''})", flush=True)
 
@@ -445,7 +445,7 @@ def main():
                 continue
             try:
                 if any(t in (0x01, 0x17) for t, *_ in elements(fd, lun)):
-                    leds(fd, lun, w)
+                    leds(fd, lun, w, m)
             except OSError as err:
                 print(f"{v} {m} ({w}): {err}", file=sys.stderr)
         return
