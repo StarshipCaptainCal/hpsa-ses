@@ -6,7 +6,9 @@ HBA mode**, without swapping the controller for an LSI/Broadcom HBA.
 - `hpsa-ses map`: which disk is in which bay, read from the shelf itself
 - `hpsa-ses locate 9 on`: blink bay 9's identify light
 - `hpsa-ses fault 9 on`: steady fault light on bay 9
-- `hpsa-ses leds`: fault lights follow ZFS automatically (failed disk = fault light; cleared once healthy or replaced)
+- `hpsa-ses leds`: lights follow ZFS automatically: failed disk = fault (amber), and on HP ProLiant
+  backplanes the **drive-status light in the center of the activity ring turns green for pool members**,
+  just as it does for a Smart Array RAID member (HBA mode normally leaves it dark)
 
 ## Why
 
@@ -57,7 +59,16 @@ hpsa-ses locate 0 on         # go look; then: hpsa-ses locate 0 off
 If more than one non-HP enclosure is attached, pick one with `-e <index or WWID>` (from `hpsa-ses enclosures`).
 HP's own backplanes are listed too; they're skipped by default but can be selected with `-e`.
 
-### Fault lights that follow ZFS
+### Lights that follow ZFS
+
+| Disk | Shelf / backplane light |
+|---|---|
+| Pool member, healthy | HP backplane: center green (SES array slot "OK") |
+| Spare, unused, not in a pool | Dark, as HP shows spares and unconfigured drives |
+| Failed (FAULTED / UNAVAIL / REMOVED / DEGRADED) | Fault (amber); stays on its bay after the disk is pulled, until ZFS drops it |
+| In a raid group that has lost redundancy | Also "do not remove" |
+| Spare in use after a failure | Center green |
+
 
 ```sh
 install -m 0755 contrib/all-hpsa-ses-leds.sh /etc/zfs/zed.d/
@@ -69,20 +80,24 @@ hpsa-ses leds --pretend-failed wwn-0x5000000000000a4c
 hpsa-ses leds
 ```
 
-The ZED hook runs `hpsa-ses leds` on every disk event; the timer re-checks every 10 minutes in case an event is missed.
-`leds` only changes fault lights, never a locate you set by hand.
+The ZED hook runs `hpsa-ses leds` on every disk event; the timer re-checks every 10 minutes in case an event is missed
+(and puts the lights back after a reboot: the backplane forgets them). Without `-e`, `leds` covers every enclosure.
+It never changes a locate you set by hand.
 
 ## Safety
 
 - Reads use *Inquiry*, *Report Physical LUNs* and *Receive Diagnostic Results* only.
 - The only write is SES control page 2 with **one** device slot selected, carrying just its IDENT and FAULT request bits. DEVICE OFF, bypass and every other element are always sent as 0 / not selected, so it can't power off or bypass a disk.
+- The Smart Array's own built-in SES device (vendor `PMCSIERA`, model `SRCv24x6G`) is skipped entirely. A *Receive
+  Diagnostic Results* sent to it locked up a P822 in testing (`Controller lockup detected`, cleared by a reboot), so
+  hpsa-ses never sends it anything.
 - Test it on an empty bay or an unused disk first.
 
 ## Tested with
 
 - HP Smart Array **P822** (firmware 8.32) in HBA mode, `hpsa` driver, Linux 7.0
 - NetApp **IOM6** shelf modules (enclosure model `DS424IOM6E`), 24 bays (6 rows of 4, bay 0 top left), with SAS and interposer-equipped SATA disks
-- HP ProLiant Gen8 12+2 LFF drive backplane (enclosure model `Gen8 ServBP 12+2`): bay map works (`-e <index>`; SES slots 0–11 = front bays 1–12, 12–13 = rear cage), and the backplane accepts locate
+- HP ProLiant Gen8 12+2 LFF drive backplane (enclosure model `Gen8 ServBP 12+2`): bay map (`-e <index>`; SES slots 0–11 = front bays 1–12, 12–13 = rear cage), locate, fault, and the drive-status (center) light via the array-slot "OK" request, all confirmed by eye
 - OpenZFS 2.4
 
 Other Smart Arrays that support HBA mode (P420, P430, P440, P822, P840…) and other SES shelves

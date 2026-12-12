@@ -13,14 +13,21 @@ usage: hpsa-ses [-c /dev/sgN] [-e ENCLOSURE] COMMAND
   status                  enclosure element status (sensors, connectors, PSUs...) + bays with lights on
   locate BAY on|off       blink the bay's identify light
   fault BAY on|off        set / clear the bay's fault light
-  leds [--pretend-failed WWN[,WWN]]
-                          make fault lights follow ZFS: on for every bay whose disk ZFS marks
-                          FAULTED / UNAVAIL / REMOVED / DEGRADED, off otherwise (never touches locate)
+  dnr BAY on|off          set / clear the bay's "do not remove" request (HP caddies: the center light)
+  array BAY VALUE         raw SES array-slot request byte (0x80 OK, 0x20 hot spare, 0x08 in critical array...)
+  leds [--pretend-failed ID[,ID]]
+                          make the lights of every enclosure (or just -e) follow ZFS (never touches locate):
+                            failed disk (FAULTED/UNAVAIL/REMOVED/DEGRADED) -> fault (amber), stays on its
+                              bay after the disk is pulled, until ZFS no longer lists it
+                            pool member -> array "OK": HP backplanes light the drive-status LED
+                              (center of the activity ring) green, as if it were in a Smart Array RAID
+                            spare -> array "hot spare"; raid group without redundancy -> DO NOT REMOVE
+                          ID = any /dev/disk/by-id name of the disk (wwn-..., scsi-...)
 
   -c  controller's /dev/sg device (default: every hpsa controller is searched)
   -e  enclosure index from "enclosures", or its WWID (default: the only non-HP enclosure)
 
-Writes are limited to the IDENT and FAULT request bits of a single device slot; DEVICE OFF and the
+Writes are limited to the IDENT, FAULT and DO NOT REMOVE request bits and the array-slot status byte of a single device slot; DEVICE OFF and the
 bypass bits are always sent as 0. Needs root and the sg module.
 """
 import argparse, ctypes, fcntl, glob, os, struct, sys
@@ -123,7 +130,7 @@ def shelf_status(fd, lun):
     used = [i for i, e in slots if (e[0] & 0x0F) != 5]
     print(f"bays: {len(slots)}, occupied: {len(used)} -> {used}")
     for i, e in slots:
-        flags = [n for n, b in (("IDENT", e[2] & 0x02), ("FAULT-SENSED", e[3] & 0x40), ("FAULT-REQ", e[3] & 0x20), ("OFF", e[3] & 0x10)) if b]
+        flags = [n for n, b in (("IDENT", e[2] & 0x02), ("DO-NOT-REMOVE", e[2] & 0x40), ("FAULT-SENSED", e[3] & 0x40), ("FAULT-REQ", e[3] & 0x20), ("OFF", e[3] & 0x10)) if b]
         if flags:
             print(f"  bay {i}: {', '.join(flags)}")
 
@@ -195,7 +202,7 @@ def shelf_map(fd, lun):
 
 
 
-def set_slot(fd, lun, bay, ident=None, fault=None):
+def set_slot(fd, lun, bay, ident=None, fault=None, dnr=None, array=None, quiet=False):
     """SES control page 2: change only IDENT and/or FAULT of one device slot, keep its other light bit as is."""
     cfg = config(fd, lun)
     st = recv_diag(fd, lun, 0x02)
@@ -212,85 +219,105 @@ def set_slot(fd, lun, bay, ident=None, fault=None):
                 cur = st[off: off + 4]
                 want_ident = bool(cur[2] & 0x02) if ident is None else ident
                 want_fault = bool(cur[3] & 0x20) if fault is None else fault
+                want_dnr = bool(cur[2] & 0x40) if dnr is None else dnr
                 ctl[off] = 0x80                                  # SELECT
-                ctl[off + 2] = 0x02 if want_ident else 0         # RQST IDENT
+                if t == 0x17:                                    # array device slot: RQST OK / HOT SPARE / REBUILD... bits
+                    ctl[off + 1] = cur[1] if array is None else array
+                ctl[off + 2] = (0x02 if want_ident else 0) | (0x40 if want_dnr else 0)   # RQST IDENT, DO NOT REMOVE
                 ctl[off + 3] = 0x20 if want_fault else 0         # RQST FAULT (DEVICE OFF / bypass stay 0)
                 done = True
             off += 4
     if not done:
         sys.exit(f"bay {bay} not found")
     passthru(fd, lun, bytes([0x1D, 0x10, 0]) + struct.pack(">H", n) + bytes(1), n, WRITE, bytes(ctl))
+    if quiet:
+        return
     e = [x for x in elements(fd, lun) if x[0] in (0x01, 0x17) and x[1] == bay][0][2]
     print(f"bay {bay}: ident={'on' if e[2] & 0x02 else 'off'} fault-requested={'on' if e[3] & 0x20 else 'off'} (status bytes {e.hex()})")
 
 
 
-CACHE = "/var/lib/hpsa-ses/bays.json"
-BAD = {"FAULTED", "UNAVAIL", "REMOVED", "DEGRADED"}
+CACHE = "/var/lib/hpsa-ses/slots.json"
+FAILED = {"FAULTED", "UNAVAIL", "REMOVED", "DEGRADED"}
+# SES array device slot bits (byte 1): HP backplanes light the drive-status LED (center of the ring) from these
+A_OK, A_SPARE, A_CRIT = 0x80, 0x20, 0x08
 
 
 def bay_disks(fd, lun):
-    """{bay: (serial, linux wwn id or None)} for every occupied bay"""
+    """{bay: (serial, [every /dev/disk/by-id name of that disk])} for occupied bays"""
     ser = disks(fd)
-    wwn_of = {}
-    for link in glob.glob("/dev/disk/by-id/wwn-*"):
+    names = {}
+    for link in glob.glob("/dev/disk/by-id/*"):
         if "-part" in link:
             continue
         dev = os.path.basename(os.path.realpath(link))
         try:
-            s = open(f"/sys/block/{dev}/device/vpd_pg80", "rb").read()[4:].decode(errors="replace").strip()
-            wwn_of[s] = os.path.basename(link)
+            s = open(f"/sys/block/{dev}/device/vpd_pg80", "rb").read()[4:].decode(errors="replace").strip("\x00 ")
         except OSError:
-            pass
-    out = {}
-    for bay, a in bay_addresses(fd, lun).items():
-        s = ser.get(a)
-        out[bay] = (s, wwn_of.get(s))
-    return out
+            continue
+        names.setdefault(s, []).append(os.path.basename(link))
+    return {bay: (ser.get(a), names.get(ser.get(a), [])) for bay, a in bay_addresses(fd, lun).items()}
 
 
-def zfs_bad():
-    """set of wwn ids ZFS considers failed (pool members and spares)"""
+def zfs_roles():
+    """{disk id (by-id name, no -part): role} - ok, crit (its raid group lost redundancy), failed, spare, spare-inuse"""
     import json, subprocess
     j = json.loads(subprocess.run(["zpool", "status", "-j", "-P"], capture_output=True, text=True, check=True).stdout)
-    bad = set()
-    def walk(v):
-        if v.get("vdev_type") == "disk" and v.get("state") in BAD:
-            bad.add(os.path.basename(v.get("path", "")).split("-part")[0])
+    roles = {}
+    def key(v):
+        return os.path.basename(v.get("path", "")).split("-part")[0]
+    def walk(v, crit):
+        if v.get("vdev_type") == "disk":
+            roles[key(v)] = "failed" if v.get("state") in FAILED else ("crit" if crit else "ok")
         for c in (v.get("vdevs") or {}).values():
-            walk(c)
+            walk(c, crit)
     for p in j.get("pools", {}).values():
-        for v in (p.get("vdevs") or {}).values():
-            walk(v)
+        for top in (p.get("vdevs") or {}).values():           # the pool itself
+            for v in (top.get("vdevs") or {}).values():       # raid groups / mirrors / single disks
+                walk(v, v.get("state") != "ONLINE")
         for v in (p.get("spares") or {}).values():
-            walk(v)
-    return bad
+            st = v.get("state")
+            roles[key(v)] = "spare" if st == "AVAIL" else "spare-inuse" if st == "INUSE" else "failed"
+    for w in PRETEND:
+        roles[w] = "failed"
+    return roles
 
 
-def leds(fd, lun):
+def leds(fd, lun, enc):
+    """make one enclosure's lights follow ZFS:
+       fault (amber) = failed disk, also on an emptied bay whose failed disk was pulled
+       array slots (HP backplanes): pool member = OK (center green), spare = hot spare,
+       member of a raid group that lost redundancy = also DO NOT REMOVE"""
     import json
     os.makedirs(os.path.dirname(CACHE), exist_ok=True)
     try:
         cache = json.load(open(CACHE))
     except (OSError, ValueError):
         cache = {}
-    present = bay_disks(fd, lun)
-    for bay, (serial, wwn) in present.items():
-        if wwn:
-            cache[wwn] = {"bay": bay, "serial": serial}
+    for bay, (serial, ids) in bay_disks(fd, lun).items():
+        for i in ids:
+            cache[i] = {"enc": enc, "bay": bay, "serial": serial}
     tmp = CACHE + ".new"
     json.dump(cache, open(tmp, "w"), indent=1, sort_keys=True); os.replace(tmp, CACHE)
-    bad = zfs_bad() | set(PRETEND)
-    want = {cache[w]["bay"] for w in bad if w in cache}
-    for w in sorted(bad - set(cache)):
-        print(f"{w}: failed but not in this enclosure - no light", flush=True)
-    st = {i: e for t, i, e, _ in elements(fd, lun) if t in (0x01, 0x17)}
-    for bay, e in sorted(st.items()):
-        on = bool(e[3] & 0x20)
-        if (bay in want) != on:
-            set_slot(fd, lun, bay, fault=bay in want)
-            who = next((f'{v["serial"]} ({k})' for k, v in cache.items() if v["bay"] == bay), "?")
-            print(f"bay {bay}: amber {'ON  - failed disk ' if bay in want else 'off - healthy again '}{who}", flush=True)
+    roles = zfs_roles()
+    want = {}
+    for i, role in roles.items():
+        c = cache.get(i)
+        if c and c["enc"] == enc:
+            want[c["bay"]] = (role, c["serial"])
+    for t, bay, e, _ in elements(fd, lun):
+        if t not in (0x01, 0x17):
+            continue
+        role, serial = want.get(bay, (None, None))
+        fault = role == "failed"
+        dnr = role == "crit"
+        arr = {"ok": A_OK, "crit": A_OK | A_CRIT, "spare": A_SPARE, "spare-inuse": A_OK}.get(role, 0)
+        now = (bool(e[3] & 0x20), bool(e[2] & 0x40), e[1] if t == 0x17 else arr)
+        if now != (fault, dnr, arr):
+            set_slot(fd, lun, bay, fault=fault, dnr=dnr, array=arr if t == 0x17 else None, quiet=True)
+            print(f"bay {bay}: {role or 'not in a pool'}{' - ' + serial if serial else ''}"
+                  f" (fault {'on' if fault else 'off'}, do-not-remove {'on' if dnr else 'off'}"
+                  f"{', array 0x%02x' % arr if t == 0x17 else ''})", flush=True)
 
 
 def controllers(only=None):
@@ -322,7 +349,9 @@ def enclosures(ctrls):
                 t, v, m = inquiry(fd, e["lun"])
             except OSError:
                 continue
-            if t == 0x0D:
+            # the Smart Array's own built-in SEP (vendor PMCSIERA) is never sent SES commands:
+            # a Receive Diagnostic to it locked up a P822 (firmware 8.32) in testing
+            if t == 0x0D and v.upper() != "PMCSIERA":
                 out.append((c, fd, e["lun"], v, m, e["wwid"].hex()))
     return out
 
@@ -353,13 +382,25 @@ def main():
         for i, (c, _, lun, v, m, w) in enumerate(encs):
             print(f"{i}: {v} {m}  wwid {w}  via {c}  lun {lun.hex()}")
         return
+    if a.cmd == "leds":
+        for i, (c, fd, lun, v, m, w) in enumerate(encs):
+            if a.e is not None and a.e not in (str(i), w):
+                continue
+            try:
+                if any(t in (0x01, 0x17) for t, *_ in elements(fd, lun)):
+                    leds(fd, lun, w)
+            except OSError as err:
+                print(f"{v} {m} ({w}): {err}", file=sys.stderr)
+        return
     c, fd, lun, v, m, w = pick(encs, a.e)
     if a.cmd == "map":
         shelf_map(fd, lun)
     elif a.cmd == "status":
         shelf_status(fd, lun)
-    elif a.cmd == "leds":
-        leds(fd, lun)
+    elif a.cmd == "array" and len(a.args) == 2 and a.args[0].isdigit():
+        set_slot(fd, lun, int(a.args[0]), array=int(a.args[1], 0))
+    elif a.cmd == "dnr" and len(a.args) == 2 and a.args[0].isdigit() and a.args[1] in ("on", "off"):
+        set_slot(fd, lun, int(a.args[0]), dnr=a.args[1] == "on")
     elif a.cmd in ("locate", "fault") and len(a.args) == 2 and a.args[0].isdigit() and a.args[1] in ("on", "off"):
         bay, on = int(a.args[0]), a.args[1] == "on"
         set_slot(fd, lun, bay, ident=on if a.cmd == "locate" else None, fault=on if a.cmd == "fault" else None)
