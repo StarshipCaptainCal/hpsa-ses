@@ -1,0 +1,9 @@
+[Unit]
+Description=Re-check the disk shelf's fault lights every 10 minutes (backup for the ZED hook)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

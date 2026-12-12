@@ -1,0 +1,8 @@
+# hpsa-ses map   (serials and addresses replaced with placeholders)
+bay  0: SERIAL0001           /dev/sdv   sas 5000000000000a0e
+bay  1: SERIAL0002           /dev/sdu   sas 5000000000000a1e
+bay  2: SERIAL0003           /dev/sdt   sas 5000000000000a2e
+bay  3: empty
+bay  4: SERIAL0004           /dev/sds   sas 5000000000000a4e
+...
+bay 23: empty

@@ -1,0 +1,7 @@
+[Unit]
+Description=Fault lights on the disk shelf follow ZFS (hpsa-ses)
+After=zfs-import.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hpsa-ses leds

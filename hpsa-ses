@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""hpsa-ses: drive-bay lights (locate / fault) and bay maps for SAS disk shelves behind an
+HP/HPE Smart Array controller in HBA mode, without replacing the controller.
+
+The Linux hpsa driver hides ("masks") enclosure devices, so ledctl, sg_ses and the kernel's
+enclosure class can't see the shelf. The controller still forwards SCSI commands to them through
+its CISS pass-through ioctl (the same channel HP's own tools use), and that is how this tool sends
+standard SES commands to the shelf.
+
+usage: hpsa-ses [-c /dev/sgN] [-e ENCLOSURE] COMMAND
+  enclosures              list enclosures behind each Smart Array (index, vendor, model, wwid)
+  map                     bay -> disk serial -> /dev name (from the shelf's own SAS addresses)
+  status                  enclosure element status (sensors, connectors, PSUs...) + bays with lights on
+  locate BAY on|off       blink the bay's identify light
+  fault BAY on|off        set / clear the bay's fault light
+  leds [--pretend-failed WWN[,WWN]]
+                          make fault lights follow ZFS: on for every bay whose disk ZFS marks
+                          FAULTED / UNAVAIL / REMOVED / DEGRADED, off otherwise (never touches locate)
+
+  -c  controller's /dev/sg device (default: every hpsa controller is searched)
+  -e  enclosure index from "enclosures", or its WWID (default: the only non-HP enclosure)
+
+Writes are limited to the IDENT and FAULT request bits of a single device slot; DEVICE OFF and the
+bypass bits are always sent as 0. Needs root and the sg module.
+"""
+import argparse, ctypes, fcntl, glob, os, struct, sys
+
+PRETEND = []
+
+# --- CISS pass-through (linux/cciss_ioctl.h, cciss_defs.h) -------------------------------------
+class IOCTL_Command(ctypes.Structure):
+    _fields_ = [("lun", ctypes.c_ubyte * 8),
+                ("cdblen", ctypes.c_ubyte), ("typeattrdir", ctypes.c_ubyte), ("timeout", ctypes.c_ushort),
+                ("cdb", ctypes.c_ubyte * 16),
+                ("scsi_status", ctypes.c_ubyte), ("sense_len", ctypes.c_ubyte), ("cmd_status", ctypes.c_ushort),
+                ("residual", ctypes.c_uint), ("more_err", ctypes.c_ubyte * 8), ("sense", ctypes.c_ubyte * 32),
+                ("buf_size", ctypes.c_ushort), ("buf", ctypes.c_void_p)]
+assert ctypes.sizeof(IOCTL_Command) == 88, ctypes.sizeof(IOCTL_Command)
+CCISS_PASSTHRU = (3 << 30) | (88 << 16) | (ord("B") << 8) | 11
+READ, WRITE = 0x80 | 0x20, 0x40 | 0x20          # Direction<<6 | ATTR_SIMPLE(4)<<3 | TYPE_CMD(0)
+
+
+def passthru(fd, lun, cdb, length, direction=READ, data=b""):
+    c = IOCTL_Command()
+    c.lun[:] = list(lun)
+    c.cdblen = len(cdb); c.typeattrdir = direction; c.timeout = 30
+    c.cdb[:len(cdb)] = list(cdb)
+    buf = ctypes.create_string_buffer(data if direction == WRITE else b"", length) if length else None
+    c.buf_size = length
+    c.buf = ctypes.cast(buf, ctypes.c_void_p).value if buf is not None else None
+    fcntl.ioctl(fd, CCISS_PASSTHRU, c)
+    if c.cmd_status not in (0, 1, 2):   # 0 success, 1 target status (check scsi_status/sense), 2 data underrun (fine)
+        raise OSError(f"CISS command status {c.cmd_status}")
+    if c.scsi_status not in (0,):
+        raise OSError(f"SCSI status {c.scsi_status:#x} sense {bytes(c.sense[:c.sense_len]).hex()}")
+    return bytes(buf.raw[:length - c.residual]) if buf is not None else b""
+
+
+def report_phys(fd):
+    n = 8 + 24 * 256
+    cdb = bytes([0xC3, 0x02, 0, 0, 0, 0]) + struct.pack(">I", n) + bytes(2)
+    r = passthru(fd, bytes(8), cdb, n)
+    ln = struct.unpack(">I", r[:4])[0]
+    out = []
+    for i in range(ln // 24):
+        e = r[8 + 24 * i: 8 + 24 * (i + 1)]
+        out.append({"lun": e[0:8], "wwid": e[8:16], "type": e[16], "flags": e[17]})
+    return out
+
+
+def inquiry(fd, lun):
+    r = passthru(fd, lun, bytes([0x12, 0, 0, 0, 96, 0]), 96)
+    return r[0] & 0x1F, r[8:16].decode(errors="replace").strip(), r[16:32].decode(errors="replace").strip()
+
+
+def recv_diag(fd, lun, page, n=8192):
+    return passthru(fd, lun, bytes([0x1C, 0x01, page]) + struct.pack(">H", n) + bytes(1), n)
+
+
+TYPES = {0x01: "Device slot", 0x02: "Power supply", 0x03: "Cooling", 0x04: "Temperature", 0x07: "Enclosure services controller",
+         0x0E: "Enclosure", 0x12: "Voltage sensor", 0x13: "Current sensor", 0x17: "Array device slot", 0x18: "SAS expander",
+         0x19: "SAS connector", 0x06: "Audible alarm", 0x0C: "Display"}
+STATUS = {0: "unsupported", 1: "OK", 2: "critical", 3: "noncritical", 4: "unrecoverable", 5: "not installed", 6: "unknown",
+          7: "not available", 8: "no access"}
+
+
+def config(fd, lun):
+    """SES page 1 -> list of (element type, count, text)"""
+    d = recv_diag(fd, lun, 0x01)
+    nsub = d[1] + 1
+    off, ntypes = 8, 0
+    for _ in range(nsub):
+        ntypes += d[off + 2]
+        off += 4 + d[off + 3]
+    hdrs = [d[off + 4 * i: off + 4 * i + 4] for i in range(ntypes)]
+    off += 4 * ntypes
+    out = []
+    for h in hdrs:
+        out.append((h[0], h[1], d[off: off + h[3]].decode(errors="replace").strip()))
+        off += h[3]
+    return out
+
+
+def elements(fd, lun):
+    """SES page 2 -> list of (type, element index within type, 4 status bytes, text)"""
+    cfg = config(fd, lun)
+    d = recv_diag(fd, lun, 0x02)
+    off, out = 8, []
+    for t, n, text in cfg:
+        off += 4                       # overall element
+        for i in range(n):
+            out.append((t, i, d[off: off + 4], text))
+            off += 4
+    return out
+
+
+def shelf_status(fd, lun):
+    for t, i, e, text in elements(fd, lun):
+        if t in (0x01, 0x17):
+            continue
+        print(f"{TYPES.get(t, hex(t)):30} {i:2}  {STATUS.get(e[0] & 0x0F, e[0] & 0x0F):13} {text}")
+    slots = [(i, e) for t, i, e, _ in elements(fd, lun) if t in (0x01, 0x17)]
+    used = [i for i, e in slots if (e[0] & 0x0F) != 5]
+    print(f"bays: {len(slots)}, occupied: {len(used)} -> {used}")
+    for i, e in slots:
+        flags = [n for n, b in (("IDENT", e[2] & 0x02), ("FAULT-SENSED", e[3] & 0x40), ("FAULT-REQ", e[3] & 0x20), ("OFF", e[3] & 0x10)) if b]
+        if flags:
+            print(f"  bay {i}: {', '.join(flags)}")
+
+
+def disks(fd):
+    """SAS address (report-luns wwid) -> serial, for every disk behind the controller"""
+    out = {}
+    for e in report_phys(fd):
+        if e["lun"][3] & 0xC0:
+            continue
+        try:
+            r = passthru(fd, e["lun"], bytes([0x12, 0x01, 0x80, 0, 64, 0]), 64)
+            out[e["wwid"].hex()] = r[4:4 + r[3]].decode(errors="replace").strip()
+        except OSError:
+            pass
+    return out
+
+
+def bay_addresses(fd, lun):
+    """SES page 0x0A -> {bay (device slot element index): SAS address of the disk}"""
+    d = recv_diag(fd, lun, 0x0A)
+    ln = struct.unpack(">H", d[2:4])[0] + 4
+    off, out = 8, {}
+    while off < ln:
+        b0, dl = d[off], d[off + 1]
+        if (b0 & 0x0F) == 6 and (b0 & 0x10):      # SAS, element index present
+            idx, nphy = d[off + 3], d[off + 4]
+            for p in range(nphy):
+                ph = d[off + 8 + 28 * p: off + 8 + 28 * (p + 1)]
+                addr = ph[12:20].hex()
+                if int(addr, 16):
+                    out[idx] = addr
+        off += 2 + dl
+    return out
+
+
+def shelf_map(fd, lun):
+    ser = disks(fd)
+    byser = {}
+    for n in os.listdir("/sys/block"):
+        try:
+            s = open(f"/sys/block/{n}/device/vpd_pg80", "rb").read()[4:].decode(errors="replace").strip()
+            byser[s] = n
+        except OSError:
+            pass
+    slots = {i: e for t, i, e, _ in elements(fd, lun) if t in (0x01, 0x17)}
+    addrs = bay_addresses(fd, lun)
+    for bay in sorted(slots):
+        a = addrs.get(bay)
+        if not a:
+            print(f"bay {bay:2}: empty"); continue
+        s = ser.get(a, "?")
+        print(f"bay {bay:2}: {s:20} /dev/{byser.get(s, '?'):5} sas {a}")
+
+
+
+def set_slot(fd, lun, bay, ident=None, fault=None):
+    """SES control page 2: change only IDENT and/or FAULT of one device slot, keep its other light bit as is."""
+    cfg = config(fd, lun)
+    st = recv_diag(fd, lun, 0x02)
+    n = struct.unpack(">H", st[2:4])[0] + 4
+    ctl = bytearray(n)
+    ctl[0] = 0x02
+    ctl[2:4] = struct.pack(">H", n - 4)
+    ctl[4:8] = st[4:8]                       # generation code must match
+    off, done = 8, False
+    for t, cnt, _ in cfg:
+        off += 4                             # overall element: not selected
+        for i in range(cnt):
+            if t in (0x01, 0x17) and i == bay and not done:
+                cur = st[off: off + 4]
+                want_ident = bool(cur[2] & 0x02) if ident is None else ident
+                want_fault = bool(cur[3] & 0x20) if fault is None else fault
+                ctl[off] = 0x80                                  # SELECT
+                ctl[off + 2] = 0x02 if want_ident else 0         # RQST IDENT
+                ctl[off + 3] = 0x20 if want_fault else 0         # RQST FAULT (DEVICE OFF / bypass stay 0)
+                done = True
+            off += 4
+    if not done:
+        sys.exit(f"bay {bay} not found")
+    passthru(fd, lun, bytes([0x1D, 0x10, 0]) + struct.pack(">H", n) + bytes(1), n, WRITE, bytes(ctl))
+    e = [x for x in elements(fd, lun) if x[0] in (0x01, 0x17) and x[1] == bay][0][2]
+    print(f"bay {bay}: ident={'on' if e[2] & 0x02 else 'off'} fault-requested={'on' if e[3] & 0x20 else 'off'} (status bytes {e.hex()})")
+
+
+
+CACHE = "/var/lib/hpsa-ses/bays.json"
+BAD = {"FAULTED", "UNAVAIL", "REMOVED", "DEGRADED"}
+
+
+def bay_disks(fd, lun):
+    """{bay: (serial, linux wwn id or None)} for every occupied bay"""
+    ser = disks(fd)
+    wwn_of = {}
+    for link in glob.glob("/dev/disk/by-id/wwn-*"):
+        if "-part" in link:
+            continue
+        dev = os.path.basename(os.path.realpath(link))
+        try:
+            s = open(f"/sys/block/{dev}/device/vpd_pg80", "rb").read()[4:].decode(errors="replace").strip()
+            wwn_of[s] = os.path.basename(link)
+        except OSError:
+            pass
+    out = {}
+    for bay, a in bay_addresses(fd, lun).items():
+        s = ser.get(a)
+        out[bay] = (s, wwn_of.get(s))
+    return out
+
+
+def zfs_bad():
+    """set of wwn ids ZFS considers failed (pool members and spares)"""
+    import json, subprocess
+    j = json.loads(subprocess.run(["zpool", "status", "-j", "-P"], capture_output=True, text=True, check=True).stdout)
+    bad = set()
+    def walk(v):
+        if v.get("vdev_type") == "disk" and v.get("state") in BAD:
+            bad.add(os.path.basename(v.get("path", "")).split("-part")[0])
+        for c in (v.get("vdevs") or {}).values():
+            walk(c)
+    for p in j.get("pools", {}).values():
+        for v in (p.get("vdevs") or {}).values():
+            walk(v)
+        for v in (p.get("spares") or {}).values():
+            walk(v)
+    return bad
+
+
+def leds(fd, lun):
+    import json
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    try:
+        cache = json.load(open(CACHE))
+    except (OSError, ValueError):
+        cache = {}
+    present = bay_disks(fd, lun)
+    for bay, (serial, wwn) in present.items():
+        if wwn:
+            cache[wwn] = {"bay": bay, "serial": serial}
+    tmp = CACHE + ".new"
+    json.dump(cache, open(tmp, "w"), indent=1, sort_keys=True); os.replace(tmp, CACHE)
+    bad = zfs_bad() | set(PRETEND)
+    want = {cache[w]["bay"] for w in bad if w in cache}
+    for w in sorted(bad - set(cache)):
+        print(f"{w}: failed but not in this enclosure - no light", flush=True)
+    st = {i: e for t, i, e, _ in elements(fd, lun) if t in (0x01, 0x17)}
+    for bay, e in sorted(st.items()):
+        on = bool(e[3] & 0x20)
+        if (bay in want) != on:
+            set_slot(fd, lun, bay, fault=bay in want)
+            who = next((f'{v["serial"]} ({k})' for k, v in cache.items() if v["bay"] == bay), "?")
+            print(f"bay {bay}: amber {'ON  - failed disk ' if bay in want else 'off - healthy again '}{who}", flush=True)
+
+
+def controllers(only=None):
+    if only:
+        return [only]
+    out = []
+    for d in sorted(glob.glob("/sys/bus/scsi/devices/*:*:*:*")):
+        host = os.path.basename(d).split(":")[0]
+        try:
+            if (open(d + "/type").read().strip() == "12"
+                    and open(f"/sys/class/scsi_host/host{host}/proc_name").read().strip() == "hpsa"):
+                out.append("/dev/" + os.listdir(d + "/scsi_generic")[0])
+        except OSError:
+            pass
+    if not out:
+        sys.exit("no hpsa (Smart Array) controller found - is the sg module loaded?")
+    return out
+
+
+def enclosures(ctrls):
+    """[(sg device, fd, lun, vendor, model, wwid)] for every SES enclosure behind the controllers"""
+    out = []
+    for c in ctrls:
+        fd = os.open(c, os.O_RDWR)
+        for e in report_phys(fd):
+            if not e["lun"][3] & 0xC0:          # disks have plain addresses; enclosures/expanders don't
+                continue
+            try:
+                t, v, m = inquiry(fd, e["lun"])
+            except OSError:
+                continue
+            if t == 0x0D:
+                out.append((c, fd, e["lun"], v, m, e["wwid"].hex()))
+    return out
+
+
+def pick(encs, sel):
+    if sel is not None:
+        for i, e in enumerate(encs):
+            if sel == str(i) or sel.lower() == e[5]:
+                return e
+        sys.exit(f"enclosure {sel} not found (see: hpsa-ses enclosures)")
+    other = [e for e in encs if e[3] not in ("HP", "HPE", "PMCSIERA")]
+    if len(other) == 1:
+        return other[0]
+    sys.exit("pick an enclosure with -e (see: hpsa-ses enclosures)")
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("-c"); ap.add_argument("-e"); ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("--pretend-failed", default="")
+    ap.add_argument("cmd", nargs="?"); ap.add_argument("args", nargs="*")
+    a = ap.parse_args()
+    if a.help or not a.cmd:
+        sys.exit(__doc__)
+    PRETEND.extend(filter(None, a.pretend_failed.split(",")))
+    encs = enclosures(controllers(a.c))
+    if a.cmd == "enclosures":
+        for i, (c, _, lun, v, m, w) in enumerate(encs):
+            print(f"{i}: {v} {m}  wwid {w}  via {c}  lun {lun.hex()}")
+        return
+    c, fd, lun, v, m, w = pick(encs, a.e)
+    if a.cmd == "map":
+        shelf_map(fd, lun)
+    elif a.cmd == "status":
+        shelf_status(fd, lun)
+    elif a.cmd == "leds":
+        leds(fd, lun)
+    elif a.cmd in ("locate", "fault") and len(a.args) == 2 and a.args[0].isdigit() and a.args[1] in ("on", "off"):
+        bay, on = int(a.args[0]), a.args[1] == "on"
+        set_slot(fd, lun, bay, ident=on if a.cmd == "locate" else None, fault=on if a.cmd == "fault" else None)
+    else:
+        sys.exit(__doc__)
+
+
+main()
