@@ -82,6 +82,7 @@ The ZED hook runs `hpsa-ses leds` on every disk event; the timer re-checks every
 
 - HP Smart Array **P822** (firmware 8.32) in HBA mode, `hpsa` driver, Linux 7.0
 - NetApp **IOM6** shelf modules (enclosure model `DS424IOM6E`), 24 bays (6 rows of 4, bay 0 top left), with SAS and interposer-equipped SATA disks
+- HP ProLiant Gen8 12+2 LFF drive backplane (enclosure model `Gen8 ServBP 12+2`): bay map works (`-e <index>`; SES slots 0–11 = front bays 1–12, 12–13 = rear cage), and the backplane accepts locate
 - OpenZFS 2.4
 
 Other Smart Arrays that support HBA mode (P420, P430, P440, P822, P840…) and other SES shelves
@@ -90,7 +91,7 @@ tested. Reports welcome.
 
 ## Limits
 
-- The bay map relies on the shelf reporting SES page 0x0A (additional element status); most SAS shelves do.
+- The bay map relies on the shelf reporting SES page 0x0A (additional element status); most SAS shelves do. Both element-index styles are handled (with and without overall elements, the EIIOE bit), since HP backplanes and NetApp IOMs differ there.
 - Element names in `status` are generic: vendor-specific element types show as hex.
 - Not affiliated with HP/HPE or NetApp.
 

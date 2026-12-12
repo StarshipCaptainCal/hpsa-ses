@@ -96,7 +96,7 @@ def config(fd, lun):
     off += 4 * ntypes
     out = []
     for h in hdrs:
-        out.append((h[0], h[1], d[off: off + h[3]].decode(errors="replace").strip()))
+        out.append((h[0], h[1], d[off: off + h[3]].decode(errors="replace").strip("\x00 ")))
         off += h[3]
     return out
 
@@ -144,15 +144,30 @@ def disks(fd):
 
 def bay_addresses(fd, lun):
     """SES page 0x0A -> {bay (device slot element index): SAS address of the disk}"""
+    # element index -> slot number; with EIIOE set the index also counts each type's overall element
+    plain, withov, pos, n = {}, {}, 0, 0
+    for t, cnt, _ in config(fd, lun):
+        for i in range(cnt):
+            if t in (0x01, 0x17):
+                plain[n + i] = i
+                withov[pos + 1 + i] = i
+        n += cnt
+        pos += cnt + 1
     d = recv_diag(fd, lun, 0x0A)
     ln = struct.unpack(">H", d[2:4])[0] + 4
     off, out = 8, {}
     while off < ln:
         b0, dl = d[off], d[off + 1]
         if (b0 & 0x0F) == 6 and (b0 & 0x10):      # SAS, element index present
-            idx, nphy = d[off + 3], d[off + 4]
+            idx = (withov if d[off + 2] & 0x01 else plain).get(d[off + 3])
+            nphy = d[off + 4]
+            if idx is None:
+                off += 2 + dl
+                continue
             for p in range(nphy):
                 ph = d[off + 8 + 28 * p: off + 8 + 28 * (p + 1)]
+                if len(ph) < 20 or (d[off + 5] >> 6) != 0:   # short or not a device-slot descriptor
+                    break
                 addr = ph[12:20].hex()
                 if int(addr, 16):
                     out[idx] = addr
